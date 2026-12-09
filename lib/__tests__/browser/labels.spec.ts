@@ -64,6 +64,12 @@ for (const backend of ["webgpu", "webgl"] as const) {
       expect(errors).toEqual([]);
     });
 
+    test("a stylesheet change leaves the labels idle (R5)", async ({ page }, info) => {
+      const { frames, loadings } = await page.evaluate<{ frames: number; loadings: number }>("T.styleChange()");
+      info.annotations.push({ type: "font-loading-events", description: String(loadings) });
+      expect(frames).toBe(0);
+    });
+
     test("the readback controls tell plainly different images apart in every channel", async ({ page }) => {
       const channels = await page.evaluate<Record<string, unknown>>("T.readback()");
       const differs = (v: unknown) => v === true || (v as { differs?: boolean })?.differs === true;
