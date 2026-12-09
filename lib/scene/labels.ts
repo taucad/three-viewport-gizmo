@@ -134,59 +134,78 @@ function drawLabel(canvas: HTMLCanvasElement, look: Look, o: SceneOptions, texel
   ctx.fillText(look.label, n / 2, (n + ascent - descent) / 2);
 }
 
-/** The faces of `fonts` still loading, with any `event` names that are. */
-const loadingFaces = (fonts: FontFaceSet, event?: Event): FontFace[] => {
+/** An unquoted generic family, which names no `FontFace`. */
+const GENERIC_FAMILY = /^(?:serif|sans-serif|monospace|cursive|fantasy|system-ui|math|emoji|fangsong|ui-(?:serif|sans-serif|monospace|rounded))$/i;
+
+/** A family name as compared: unquoted, trimmed and lowercase. An engine may report a face's family quoted. */
+const familyKey = (name: string) => name.trim().replace(/^(["'])(.*)\1$/, "$2").trim().toLowerCase();
+
+/**
+ * Whether `face` is of a family the CSS `font-family` `list` names; its unquoted generic families name none. A comma
+ * inside a quoted name does not separate families.
+ */
+const names = (list: string, face: FontFace) =>
+  (list.match(/(?:"[^"]*"|'[^']*'|[^,"'])+/g) ?? []).some((name) => !GENERIC_FAMILY.test(name.trim()) && familyKey(name) === familyKey(face.family));
+
+/** The faces of `fonts` with `status` that `uses` accepts, with any `event` names. */
+const facesOf = (fonts: FontFaceSet, status: FontFaceLoadStatus, uses: (face: FontFace) => boolean, event?: Event) => {
   const faces = new Set<FontFace>();
-  for (const face of (event as FontFaceSetLoadEvent | undefined)?.fontfaces ?? []) if (face.status === "loading") faces.add(face);
-  fonts.forEach((face) => face.status === "loading" && faces.add(face));
-  return [...faces];
+  const add = (face: FontFace) => face.status === status && uses(face) && faces.add(face);
+  for (const face of (event as FontFaceSetLoadEvent | undefined)?.fontfaces ?? []) add(face);
+  fonts.forEach(add);
+  return faces;
 };
 
 /**
- * Calls `onLoaded` once each time `document.fonts` finishes a round of loading, and returns the function that stops
+ * Calls `onSettled` once each time `document.fonts` finishes a round of loading, and returns the function that stops
  * it. A round starts with `loading`, which every engine fires, whether the host added and loaded a `FontFace` or text
- * drawn in a CSS `@font-face` family started the load. `loadingdone` is not used: WebKit never fires it for a face the
- * page adds and then loads. A round collects every face still loading, from the event and the set, and waits for each
- * to settle, again until none is left, since a face can join meanwhile; with none found it waits for the set's
- * `ready`. Each face's own promise is the signal, not `ready` alone, which says nothing about a face that starts
- * loading after it settles. Loads that overlap share one round and one call, a round under way at construction counts, and
- * nothing is called after the stop.
+ * drawn in a CSS `@font-face` family started the load, or with `loadingdone`, which WebKit never fires for a face the
+ * page adds and then loads. A round collects every face `uses` accepts that is still loading, from the event and the
+ * set, and waits for each to settle, again until none is left, since a face can join meanwhile; with none found it
+ * waits for the set's `ready`. Each face's own promise is the signal, not `ready` alone, which says nothing about a
+ * face that starts loading after it settles. Loads that overlap share one round and one call, a round under way at
+ * construction counts, and nothing is called after the stop.
  *
  * The call then waits one animation frame: a canvas resolves its font through the document's style, which a browser
  * may bring up to date only at its next rendering update after the face settles. A hidden page renders no frames, so
  * its labels redraw at its first frame back, the first time they are seen.
+ *
+ * A round is no reason to draw: WebKit fires `loading`, naming no face, whenever the document's stylesheets change.
+ * The caller decides from the faces that have loaded.
  */
-function watchFonts(onLoaded: () => void): () => void {
+function watchFonts(uses: (face: FontFace) => boolean, onSettled: () => void): () => void {
   const fonts = globalThis.document?.fonts;
   if (!fonts) return () => {};
   let waiting = false;
   let stopped = false;
   const round = async (event?: Event) => {
-    let faces = loadingFaces(fonts, event);
+    let faces = [...facesOf(fonts, "loading", uses, event)];
     if (faces.length === 0) await fonts.ready.catch(() => {});
-    // A face can start loading during the frame wait, when `onLoading` ignores its event, so look again after it.
+    // A face can start loading during the frame wait, when `onEvent` ignores its event, so look again after it.
     do {
       while (faces.length > 0) {
         await Promise.allSettled(faces.map((face) => face.loaded));
-        faces = loadingFaces(fonts);
+        faces = [...facesOf(fonts, "loading", uses)];
       }
       if (typeof globalThis.requestAnimationFrame === "function") await new Promise(requestAnimationFrame);
-      faces = loadingFaces(fonts);
+      faces = [...facesOf(fonts, "loading", uses)];
     } while (faces.length > 0);
   };
-  const onLoading = (event?: Event) => {
+  const onEvent = (event?: Event) => {
     if (waiting) return;
     waiting = true;
     void round(event).then(() => {
       waiting = false;
-      if (!stopped) onLoaded();
+      if (!stopped) onSettled();
     });
   };
-  fonts.addEventListener("loading", onLoading);
-  if (fonts.status === "loading") onLoading();
+  fonts.addEventListener("loading", onEvent);
+  fonts.addEventListener("loadingdone", onEvent);
+  if (fonts.status === "loading") onEvent();
   return () => {
     stopped = true;
-    fonts.removeEventListener("loading", onLoading);
+    fonts.removeEventListener("loading", onEvent);
+    fonts.removeEventListener("loadingdone", onEvent);
   };
 }
 
@@ -195,18 +214,28 @@ type Entry = { canvas: HTMLCanvasElement; texture: CanvasTexture; look: Look };
 /**
  * One small texture per label (P3, R25): a face's own, sized from `size` and the device pixel ratio (D13), and a
  * hover texture only where the hover look differs (D14). The cube's edges and corners have none. Late web fonts redraw
- * every texture in place (R25), with no `set()`: see `watchFonts`. `onRedraw` asks for a frame.
+ * every texture in place (R25), with no `set()`: see `watchFonts`. Only a face of a family the labels name that has
+ * loaded since they were drawn does; anything else `document.fonts` reports leaves the viewer idle. `onRedraw` asks for
+ * a frame.
  */
 export const canvasLabels: LabelProvider = (built) => {
   const dpr = globalThis.devicePixelRatio || 1;
   let o = built;
   const entries = new Map<string, Entry>();
+  const uses = (face: FontFace) => names(o.font.family, face);
+  const loaded = () => {
+    const fonts = globalThis.document?.fonts;
+    return fonts ? facesOf(fonts, "loaded", uses) : new Set<FontFace>();
+  };
+  /** The loaded faces the labels were last drawn with: any other loaded face of their families is new to them. */
+  let drawnWith = loaded();
 
   const draw = (part: LabelPart, entry: Entry) =>
     drawLabel(entry.canvas, entry.look, o, entry.canvas.width / cssExtent(built, part));
 
   const redraw = (next: SceneOptions) => {
     o = next;
+    drawnWith = loaded();
     for (const [key, entry] of entries) {
       const [part, state] = key.split("|") as [LabelPart, "idle" | "hover"];
       const look = lookOf(o, part, state);
@@ -222,7 +251,8 @@ export const canvasLabels: LabelProvider = (built) => {
     }
   };
 
-  const unwatch = watchFonts(() => {
+  const unwatch = watchFonts(uses, () => {
+    if (![...loaded()].some((face) => !drawnWith.has(face))) return;
     redraw(o);
     labels.onRedraw?.();
   });

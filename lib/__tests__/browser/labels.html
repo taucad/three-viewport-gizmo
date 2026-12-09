@@ -311,6 +311,42 @@
       };
 
       /**
+       * R5: a stylesheet change is no reason to redraw. WebKit fires `document.fonts` `loading`, naming no face, each
+       * time a `<style>` is added or removed; the labels, in a web font that has already loaded, stay as drawn and ask
+       * for no frame. `loadings` counts the events, so a run shows whether the engine fired any.
+       */
+      const styleChange = async () => {
+        // A page's fonts come from its stylesheets: a CSS `@font-face`, loaded before the labels draw.
+        const fontStyle = document.createElement("style");
+        fontStyle.textContent = "@font-face { font-family: S2StyleFont; src: url(/tests/browser/fixtures/geist-latin.woff2?style) }";
+        document.head.append(fontStyle);
+        await document.fonts.load("12px S2StyleFont");
+        const options = { type: "cube", font: { family: "S2StyleFont, serif" } };
+        const { scene, target } = await shoot(options, { dpr: 2 });
+        let frames = 0;
+        scene.labels.onRedraw = () => frames++;
+        let loadings = 0;
+        const onLoading = () => loadings++;
+        document.fonts.addEventListener("loading", onLoading);
+        const frame = () => new Promise(requestAnimationFrame);
+        for (let i = 0; i < 4; i++) {
+          const style = document.createElement("style");
+          style.textContent = `.s2-style-${i} { color: red }`;
+          document.head.append(style);
+          await frame();
+          style.remove();
+          await frame();
+        }
+        await document.fonts.ready;
+        for (let i = 0; i < 3; i++) await frame();
+        document.fonts.removeEventListener("loading", onLoading);
+        disposeScene(scene);
+        target.dispose();
+        fontStyle.remove();
+        return { frames, loadings };
+      };
+
+      /**
        * S5: the rounded cube's face labels bleed to their edges. With every piece one colour and no text, any pixel in
        * the silhouette off that colour is a sliver in a corner notch or a line along a face boundary.
        */
@@ -441,7 +477,7 @@
         return channels;
       };
 
-      window.T = { memory, sharp, lateFont, cssFont, seams, readback };
+      window.T = { memory, sharp, lateFont, cssFont, styleChange, seams, readback };
       window.READY = true;
     </script>
   </body>

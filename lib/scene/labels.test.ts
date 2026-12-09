@@ -115,11 +115,16 @@ describe("canvasLabels", () => {
     }
   });
 
+  /** The family of the web font the labels below use, and their options: a quoted name before a generic fallback. */
+  const WEB_FAMILY = "Gizmo Test";
+  const WEB_FONT = { type: "cube", font: { family: `"${WEB_FAMILY}", sans-serif` } } as const;
+
   /** A face whose load the test settles: `status` and `loaded` as a `FontFace` has them. */
-  type Face = { status: FontFaceLoadStatus; loaded: Promise<unknown>; settle(): void };
-  const face = (): Face => {
+  type Face = { family: string; status: FontFaceLoadStatus; loaded: Promise<unknown>; settle(): void };
+  const face = (family: string): Face => {
     let settle!: () => void;
     const f: Face = {
+      family,
       status: "loading",
       loaded: new Promise<void>((r) => (settle = r)),
       settle: () => {
@@ -131,9 +136,10 @@ describe("canvasLabels", () => {
   };
 
   /**
-   * A `document.fonts` stand-in. `load()` adds a loading face and starts a round as the engines do: `loading`, with a
-   * fresh `ready`, or with `ready` left already settled (`stale`, which some engine might do).
-   * `event: false` fires `loading` with no `fontfaces`, as Chromium does.
+   * A `document.fonts` stand-in. `load()` adds a loading face of `family` (by default the one `WEB_FONT` labels use)
+   * and starts a round as the engines do: `loading`, with a fresh `ready`, or with `ready` left already settled
+   * (`stale`, which some engine might do). `event: false` fires `loading` with no `fontfaces`, as Chromium does.
+   * `add()` puts a loading face in the set with no event.
    */
   const fontSet = ({ status = "loaded", stale = false }: { status?: FontFaceSetLoadStatus; stale?: boolean } = {}) => {
     const faces: Face[] = [];
@@ -142,9 +148,13 @@ describe("canvasLabels", () => {
       status,
       ready: Promise.resolve() as Promise<unknown>,
       forEach: (fn: (f: Face) => void) => faces.forEach(fn),
-      load({ event = true } = {}) {
-        const f = face();
+      add(family = WEB_FAMILY) {
+        const f = face(family);
         faces.push(f);
+        return f;
+      },
+      load({ event = true, family = WEB_FAMILY } = {}) {
+        const f = fonts.add(family);
         // `ready` stays one promise while the set is loading.
         if (fonts.status !== "loading" && !stale) fonts.ready = new Promise<void>((r) => (finish = r));
         fonts.status = "loading";
@@ -180,7 +190,7 @@ describe("canvasLabels", () => {
   it("redraws once when a round of font loading ends, after a frame, with no set() and no loadingdone", async () => {
     const frame = frames();
     const fonts = fontSet();
-    const { labels } = request(resolve({ type: "cube" }));
+    const { labels } = request(resolve(WEB_FONT));
     const texture = labels.texture("x", "idle");
     const version = texture.version;
     labels.onRedraw = vi.fn();
@@ -201,7 +211,7 @@ describe("canvasLabels", () => {
   it("waits for the faces when `ready` is already settled at `loading` (Safari)", async () => {
     const frame = frames();
     const fonts = fontSet({ stale: true });
-    const { labels } = request(resolve({ type: "cube" }));
+    const { labels } = request(resolve(WEB_FONT));
     labels.onRedraw = vi.fn();
     const f = fonts.load();
     await flush();
@@ -216,7 +226,7 @@ describe("canvasLabels", () => {
   it("finds loading faces in the set when the event names none (Chromium), and waits for one that joins", async () => {
     const frame = frames();
     const fonts = fontSet({ stale: true });
-    const { labels } = request(resolve({ type: "cube" }));
+    const { labels } = request(resolve(WEB_FONT));
     labels.onRedraw = vi.fn();
     const first = fonts.load({ event: false });
     const second = fonts.load({ event: false }); // joins the round under way: no second round
@@ -233,7 +243,7 @@ describe("canvasLabels", () => {
   it("keeps the round open for a face that starts loading during its frame wait", async () => {
     const frame = frames();
     const fonts = fontSet({ stale: true });
-    const { labels } = request(resolve({ type: "cube" }));
+    const { labels } = request(resolve(WEB_FONT));
     labels.onRedraw = vi.fn();
     const first = fonts.load();
     first.settle();
@@ -250,7 +260,7 @@ describe("canvasLabels", () => {
   it("falls back to the set's `ready` when no face is loading", async () => {
     const frame = frames();
     const fonts = fontSet();
-    const { labels } = request(resolve({ type: "cube" }));
+    const { labels } = request(resolve(WEB_FONT));
     labels.onRedraw = vi.fn();
     let finish!: () => void;
     fonts.ready = new Promise<void>((r) => (finish = r));
@@ -258,6 +268,7 @@ describe("canvasLabels", () => {
     await flush();
     await frame();
     expect(labels.onRedraw).not.toHaveBeenCalled();
+    fonts.add().settle(); // a face the set did not list as loading at the event has loaded by `ready`
     finish();
     await flush();
     await frame();
@@ -267,17 +278,92 @@ describe("canvasLabels", () => {
   it("counts a round already under way at construction", async () => {
     const frame = frames();
     const fonts = fontSet({ status: "loading" });
-    const { labels } = request(resolve({ type: "cube" }));
+    fonts.add();
+    const { labels } = request(resolve(WEB_FONT));
     labels.onRedraw = vi.fn();
     await fonts.done();
     await frame();
     expect(labels.onRedraw).toHaveBeenCalledOnce();
   });
 
+  it("stays idle for a `loading` with no face loading, as WebKit fires on every stylesheet change (R5)", async () => {
+    const frame = frames();
+    const fonts = fontSet();
+    fonts.add().settle(); // the labels' web font is already loaded
+    const { labels } = request(resolve(WEB_FONT));
+    const texture = labels.texture("x", "idle");
+    const version = texture.version;
+    labels.onRedraw = vi.fn();
+    for (let i = 0; i < 2; i++) fonts.dispatchEvent(Object.assign(new Event("loading"), { fontfaces: [] }));
+    await flush();
+    await frame();
+    await frame();
+    expect(labels.onRedraw).not.toHaveBeenCalled();
+    expect(texture.version).toBe(version);
+  });
+
+  it("stays idle for a face of a family the labels do not use, at `loading` or `loadingdone`", async () => {
+    const frame = frames();
+    const fonts = fontSet();
+    const { labels } = request(resolve(WEB_FONT));
+    const texture = labels.texture("x", "idle");
+    const version = texture.version;
+    labels.onRedraw = vi.fn();
+    const other = fonts.load({ family: "Other Face" });
+    await fonts.done();
+    fonts.dispatchEvent(Object.assign(new Event("loadingdone"), { fontfaces: [other] }));
+    await flush();
+    await frame();
+    await frame();
+    expect(labels.onRedraw).not.toHaveBeenCalled();
+    expect(texture.version).toBe(version);
+  });
+
+  it("redraws once at `loadingdone` naming a face of a family the labels use, after a frame", async () => {
+    const frame = frames();
+    const fonts = fontSet();
+    const { labels } = request(resolve(WEB_FONT));
+    const texture = labels.texture("x", "idle");
+    const version = texture.version;
+    labels.onRedraw = vi.fn();
+    const f = fonts.add();
+    f.settle();
+    fonts.dispatchEvent(Object.assign(new Event("loadingdone"), { fontfaces: [f] }));
+    await flush();
+    expect(labels.onRedraw).not.toHaveBeenCalled();
+    await frame();
+    expect(labels.onRedraw).toHaveBeenCalledOnce();
+    expect(texture.version).toBeGreaterThan(version);
+    fonts.dispatchEvent(Object.assign(new Event("loadingdone"), { fontfaces: [f] })); // nothing new has loaded
+    await flush();
+    await frame();
+    expect(labels.onRedraw).toHaveBeenCalledOnce();
+  });
+
+  it.each([
+    ["an unquoted name, matched without case", "gizmo test, serif", '"GIZMO TEST"', 1],
+    ["a single-quoted name", "'Gizmo Test', sans-serif", "Gizmo Test", 1],
+    ["the second of a list", "Inter, 'Gizmo Test', sans-serif", "gizmo test", 1],
+    ["a generic family, which no face is", "sans-serif", "sans-serif", 0],
+    ["a quoted name that is a generic's", '"monospace", monospace', "Monospace", 1],
+    ["a quoted name with a comma", '"Gizmo, Test", serif', "Gizmo, Test", 1],
+    ["a ui- name that is no generic", "ui-custom, serif", "ui-custom", 1],
+    ["an unquoted ui- generic", "ui-rounded", "ui-rounded", 0],
+  ])("matches a face's family against %s", async (_, family, faceFamily, redraws) => {
+    const frame = frames();
+    const fonts = fontSet();
+    const { labels } = request(resolve({ type: "cube", font: { family } }));
+    labels.onRedraw = vi.fn();
+    fonts.load({ family: faceFamily });
+    await fonts.done();
+    await frame();
+    expect(labels.onRedraw).toHaveBeenCalledTimes(redraws);
+  });
+
   it("never redraws after dispose, even for a round pending at dispose or its frame", async () => {
     const frame = frames();
     const fonts = fontSet();
-    const { labels } = request(resolve({ type: "cube" }));
+    const { labels } = request(resolve(WEB_FONT));
     labels.texture("x", "idle");
     labels.onRedraw = vi.fn();
     fonts.load();
@@ -288,7 +374,7 @@ describe("canvasLabels", () => {
     await fonts.done();
     await frame();
     const late = fontSet();
-    const other = canvasLabels(resolve({ type: "cube" }));
+    const other = canvasLabels(resolve(WEB_FONT));
     other.onRedraw = vi.fn();
     late.load();
     await late.done(); // the round is waiting for its frame
