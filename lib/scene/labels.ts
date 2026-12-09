@@ -135,14 +135,17 @@ function drawLabel(canvas: HTMLCanvasElement, look: Look, o: SceneOptions, texel
 }
 
 /** An unquoted generic family, which names no `FontFace`. */
-const GENERIC_FAMILY = /^(?:serif|sans-serif|monospace|cursive|fantasy|system-ui|math|emoji|fangsong|ui-.+)$/i;
+const GENERIC_FAMILY = /^(?:serif|sans-serif|monospace|cursive|fantasy|system-ui|math|emoji|fangsong|ui-(?:serif|sans-serif|monospace|rounded))$/i;
 
 /** A family name as compared: unquoted, trimmed and lowercase. An engine may report a face's family quoted. */
 const familyKey = (name: string) => name.trim().replace(/^(["'])(.*)\1$/, "$2").trim().toLowerCase();
 
-/** Whether `face` is of a family the CSS `font-family` `list` names; its unquoted generic families name none. */
+/**
+ * Whether `face` is of a family the CSS `font-family` `list` names; its unquoted generic families name none. A comma
+ * inside a quoted name does not separate families.
+ */
 const names = (list: string, face: FontFace) =>
-  list.split(",").some((name) => !GENERIC_FAMILY.test(name.trim()) && familyKey(name) === familyKey(face.family));
+  (list.match(/(?:"[^"]*"|'[^']*'|[^,"'])+/g) ?? []).some((name) => !GENERIC_FAMILY.test(name.trim()) && familyKey(name) === familyKey(face.family));
 
 /** The faces of `fonts` with `status` that `uses` accepts, with any `event` names. */
 const facesOf = (fonts: FontFaceSet, status: FontFaceLoadStatus, uses: (face: FontFace) => boolean, event?: Event) => {

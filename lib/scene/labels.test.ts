@@ -346,6 +346,9 @@ describe("canvasLabels", () => {
     ["the second of a list", "Inter, 'Gizmo Test', sans-serif", "gizmo test", 1],
     ["a generic family, which no face is", "sans-serif", "sans-serif", 0],
     ["a quoted name that is a generic's", '"monospace", monospace', "Monospace", 1],
+    ["a quoted name with a comma", '"Gizmo, Test", serif', "Gizmo, Test", 1],
+    ["a ui- name that is no generic", "ui-custom, serif", "ui-custom", 1],
+    ["an unquoted ui- generic", "ui-rounded", "ui-rounded", 0],
   ])("matches a face's family against %s", async (_, family, faceFamily, redraws) => {
     const frame = frames();
     const fonts = fontSet();
